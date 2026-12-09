@@ -730,6 +730,8 @@ impl AnthropicModelProvider {
         Some(native_tools)
     }
 
+    /// Test-only convenience: the replaying form used by the existing tests.
+    #[cfg(test)]
     fn parse_assistant_tool_call_message(content: &str) -> Option<Vec<NativeContentOut>> {
         Self::parse_assistant_tool_call_message_with(content, true)
     }
@@ -1192,6 +1194,8 @@ impl AnthropicModelProvider {
         })
     }
 
+    /// Test-only convenience: the replaying form used by the existing tests.
+    #[cfg(test)]
     fn convert_messages(messages: &[ChatMessage]) -> (Option<SystemPrompt>, Vec<NativeMessage>) {
         Self::convert_messages_with(messages, true)
     }
