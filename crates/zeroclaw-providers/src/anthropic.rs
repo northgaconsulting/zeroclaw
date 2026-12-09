@@ -84,6 +84,15 @@ pub struct AnthropicModelProvider {
     base_url: String,
     max_tokens: u32,
     timeout_secs: u64,
+    /// `false` strips stored `reasoning_content` (thinking blocks and their
+    /// signatures) from assistant history before sending. Anthropic binds a
+    /// signature to the exact prompt prefix, so replaying a block after the
+    /// system prompt or earlier history changed is rejected with 400
+    /// ("Invalid `signature` in `thinking` block").
+    replay_assistant_reasoning: bool,
+    /// Extra top-level request-body fields from `provider_extra`, for example
+    /// `{"thinking": {"type": "between_tools"}}`. Extra keys win on a clash.
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     /// Memoized cleaned tool schemas: each registered schema is cleaned once
     /// per provider instance (not once per request) and the byte-stable
     /// result keeps the `cache_control` tools block identical across
@@ -521,6 +530,8 @@ pub struct AnthropicBuilder {
     base_url: Option<String>,
     max_tokens: Option<u32>,
     timeout_secs: Option<u64>,
+    replay_assistant_reasoning: bool,
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl AnthropicBuilder {
@@ -556,6 +567,22 @@ impl AnthropicBuilder {
         self
     }
 
+    /// Never replay stored thinking blocks (`replay_assistant_reasoning = false`).
+    pub fn without_assistant_reasoning_replay(mut self) -> Self {
+        self.replay_assistant_reasoning = false;
+        self
+    }
+
+    /// Extra top-level request-body fields (`provider_extra`); only an object
+    /// is accepted, anything else is ignored.
+    pub fn extra_body(mut self, extra: serde_json::Value) -> Self {
+        self.extra_body = match extra {
+            serde_json::Value::Object(map) if !map.is_empty() => Some(map),
+            _ => None,
+        };
+        self
+    }
+
     pub fn build(self) -> AnthropicModelProvider {
         AnthropicModelProvider {
             alias: self.alias,
@@ -567,6 +594,8 @@ impl AnthropicBuilder {
             timeout_secs: self
                 .timeout_secs
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
+            replay_assistant_reasoning: self.replay_assistant_reasoning,
+            extra_body: self.extra_body,
             schema_cache: zeroclaw_api::schema::SchemaCleanCache::new(),
         }
     }
@@ -582,7 +611,22 @@ impl AnthropicModelProvider {
             base_url: None,
             max_tokens: None,
             timeout_secs: None,
+            replay_assistant_reasoning: true,
+            extra_body: None,
         }
+    }
+
+    /// The request body as JSON with `provider_extra` fields merged in at the
+    /// top level (extra keys win on a clash).
+    fn request_body(&self, request: &NativeChatRequest) -> serde_json::Value {
+        let mut body =
+            serde_json::to_value(request).expect("NativeChatRequest should serialize to JSON");
+        if let (Some(extra), Some(obj)) = (self.extra_body.as_ref(), body.as_object_mut()) {
+            for (key, value) in extra {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+        body
     }
 
     fn is_setup_token(token: &str) -> bool {
@@ -687,6 +731,15 @@ impl AnthropicModelProvider {
     }
 
     fn parse_assistant_tool_call_message(content: &str) -> Option<Vec<NativeContentOut>> {
+        Self::parse_assistant_tool_call_message_with(content, true)
+    }
+
+    /// `replay_reasoning = false` drops stored thinking blocks instead of
+    /// replaying them (see `replay_assistant_reasoning`).
+    fn parse_assistant_tool_call_message_with(
+        content: &str,
+        replay_reasoning: bool,
+    ) -> Option<Vec<NativeContentOut>> {
         let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
         let tool_calls = value
             .get("tool_calls")
@@ -698,10 +751,11 @@ impl AnthropicModelProvider {
         // with thinking blocks (including signatures) before any tool_use
         // blocks. The reasoning_content field stores JSON-encoded thinking
         // blocks from the original response.
-        if let Some(reasoning) = value
-            .get("reasoning_content")
-            .and_then(serde_json::Value::as_str)
-            .filter(|r| !r.is_empty())
+        if replay_reasoning
+            && let Some(reasoning) = value
+                .get("reasoning_content")
+                .and_then(serde_json::Value::as_str)
+                .filter(|r| !r.is_empty())
         {
             for part in reasoning.split('\n') {
                 if let Ok(block) = serde_json::from_str::<serde_json::Value>(part) {
@@ -1139,6 +1193,15 @@ impl AnthropicModelProvider {
     }
 
     fn convert_messages(messages: &[ChatMessage]) -> (Option<SystemPrompt>, Vec<NativeMessage>) {
+        Self::convert_messages_with(messages, true)
+    }
+
+    /// `replay_reasoning = false` leaves stored thinking blocks out of the
+    /// assistant history (see `replay_assistant_reasoning`).
+    fn convert_messages_with(
+        messages: &[ChatMessage],
+        replay_reasoning: bool,
+    ) -> (Option<SystemPrompt>, Vec<NativeMessage>) {
         let mut system_text = None;
         let mut native_messages = Vec::new();
         let mut run = ToolResultRun::default();
@@ -1162,7 +1225,9 @@ impl AnthropicModelProvider {
                     }
                 }
                 "assistant" => {
-                    if let Some(blocks) = Self::parse_assistant_tool_call_message(&msg.content) {
+                    if let Some(blocks) =
+                        Self::parse_assistant_tool_call_message_with(&msg.content, replay_reasoning)
+                    {
                         run.begin(
                             blocks
                                 .iter()
@@ -2491,7 +2556,8 @@ impl ModelProvider for AnthropicModelProvider {
             )
         })?;
 
-        let (system_prompt, mut messages) = Self::convert_messages(request.messages);
+        let (system_prompt, mut messages) =
+            Self::convert_messages_with(request.messages, self.replay_assistant_reasoning);
 
         // Auto-cache last message if conversation is long
         if Self::should_cache_conversation(request.messages) {
@@ -2555,12 +2621,13 @@ impl ModelProvider for AnthropicModelProvider {
             thinking: thinking_config,
         };
 
+        let body = self.request_body(&native_request);
         let req = self
             .http_client()
             .post(format!("{}/v1/messages", self.base_url))
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
-            .json(&native_request);
+            .json(&body);
 
         let response = self
             .apply_auth(req, credential, thinking_display_beta)
@@ -2695,7 +2762,8 @@ impl ModelProvider for AnthropicModelProvider {
             }
         };
 
-        let (system_prompt, mut messages) = Self::convert_messages(request.messages);
+        let (system_prompt, mut messages) =
+            Self::convert_messages_with(request.messages, self.replay_assistant_reasoning);
         if Self::should_cache_conversation(request.messages) {
             Self::apply_cache_to_last_message(&mut messages);
         }
@@ -2752,8 +2820,7 @@ impl ModelProvider for AnthropicModelProvider {
             };
             // Serialize eagerly so the request body is owned and `'static`
             // across the async boundary.
-            let body = serde_json::to_value(&native_request)
-                .expect("NativeChatRequest should serialize to JSON");
+            let body = self.request_body(&native_request);
             let client = self.http_client();
             let url = format!("{}/v1/messages", self.base_url);
             let is_oauth = Self::is_setup_token(&credential);
@@ -8137,5 +8204,74 @@ data: {\"type\":\"message_stop\"}\n\n";
             serde_json::from_str(&reasoning).expect("reasoning_content line must be a JSON object");
         assert_eq!(parsed["thinking"], "");
         assert_eq!(parsed["signature"], "sigX");
+    }
+}
+
+#[cfg(test)]
+mod reasoning_replay_and_extra_body_tests {
+    use super::*;
+
+    const STORED_TOOL_TURN: &str = r#"{"content":null,"reasoning_content":"{\"thinking\":\"checking the variants\",\"signature\":\"sig-bound-to-old-prefix\"}","tool_calls":[{"id":"toolu_01","name":"commerce__list_variants","arguments":"{\"productId\":\"p1\"}"}]}"#;
+
+    #[test]
+    fn stored_reasoning_is_replayed_by_default_and_dropped_when_disabled() {
+        let replayed =
+            AnthropicModelProvider::parse_assistant_tool_call_message_with(STORED_TOOL_TURN, true)
+                .unwrap();
+        assert!(
+            replayed
+                .iter()
+                .any(|b| matches!(b, NativeContentOut::Thinking { .. })),
+            "default keeps the thinking block"
+        );
+
+        let stripped =
+            AnthropicModelProvider::parse_assistant_tool_call_message_with(STORED_TOOL_TURN, false)
+                .unwrap();
+        assert!(
+            !stripped
+                .iter()
+                .any(|b| matches!(b, NativeContentOut::Thinking { .. })),
+            "replay disabled drops the thinking block"
+        );
+        assert!(
+            stripped
+                .iter()
+                .any(|b| matches!(b, NativeContentOut::ToolUse { .. })),
+            "the tool call itself survives"
+        );
+    }
+
+    #[test]
+    fn request_body_merges_provider_extra_at_top_level() {
+        let provider = AnthropicModelProvider::builder("default")
+            .extra_body(serde_json::json!({ "thinking": { "type": "between_tools" } }))
+            .build();
+        let request = NativeChatRequest {
+            model: "claude-sonnet-5-5".to_string(),
+            max_tokens: 64,
+            system: None,
+            messages: Vec::new(),
+            temperature: None,
+            tools: None,
+            tool_choice: None,
+            stream: None,
+            thinking: None,
+        };
+        let body = provider.request_body(&request);
+        assert_eq!(body["thinking"]["type"], "between_tools");
+        assert_eq!(body["model"], "claude-sonnet-5-5");
+
+        let plain = AnthropicModelProvider::builder("default").build();
+        assert!(plain.request_body(&request).get("thinking").is_none());
+        let not_an_object = AnthropicModelProvider::builder("default")
+            .extra_body(serde_json::json!("nope"))
+            .build();
+        assert!(
+            not_an_object
+                .request_body(&request)
+                .get("thinking")
+                .is_none()
+        );
     }
 }

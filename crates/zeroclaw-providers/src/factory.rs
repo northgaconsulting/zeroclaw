@@ -1098,6 +1098,15 @@ impl FamilyProviderFactory for AnthropicModelProviderConfig {
         if let Some(ts) = opts.provider_timeout_secs {
             b = b.timeout_secs(ts);
         }
+        if opts.replay_assistant_reasoning == Some(false) {
+            b = b.without_assistant_reasoning_replay();
+        }
+        if let Some(extra) = merge_extra_body(
+            opts.provider_extra.as_ref(),
+            opts.chat_template_kwargs.as_ref(),
+        ) {
+            b = b.extra_body(extra);
+        }
         Ok(Box::new(b.build()))
     }
 }
