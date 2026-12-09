@@ -730,12 +730,6 @@ impl AnthropicModelProvider {
         Some(native_tools)
     }
 
-    /// Test-only convenience: the replaying form used by the existing tests.
-    #[cfg(test)]
-    fn parse_assistant_tool_call_message(content: &str) -> Option<Vec<NativeContentOut>> {
-        Self::parse_assistant_tool_call_message_with(content, true)
-    }
-
     /// `replay_reasoning = false` drops stored thinking blocks instead of
     /// replaying them (see `replay_assistant_reasoning`).
     fn parse_assistant_tool_call_message_with(
