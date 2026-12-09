@@ -3950,10 +3950,14 @@ impl SlackChannel {
                 "✅✅ *{}*",
                 i18n::get_required_cli_string("channel-telegram-approval-ack-always-approved")
             ),
-            ChannelApprovalResponse::Deny => format!(
-                "❌ *{}*",
-                i18n::get_required_cli_string("channel-telegram-approval-ack-denied")
-            ),
+            // A deny with edited arguments is still a deny from the card's point of
+            // view; the replacement travels with the response, not the card.
+            ChannelApprovalResponse::Deny | ChannelApprovalResponse::DenyWithEdit { .. } => {
+                format!(
+                    "❌ *{}*",
+                    i18n::get_required_cli_string("channel-telegram-approval-ack-denied")
+                )
+            }
         };
         if let Some(user) = responder {
             text.push_str(&format!(" by <@{user}>"));
