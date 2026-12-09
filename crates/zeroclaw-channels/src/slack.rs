@@ -436,6 +436,18 @@ const SLACK_SUPPORTED_IMAGE_MIME_TYPES: &[&str] = &[
     "image/bmp",
 ];
 
+/// An approval button tap parsed from a Socket Mode `interactive` envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApprovalBlockAction {
+    token: String,
+    response: ChannelApprovalResponse,
+    responder: String,
+    channel: String,
+    /// `ts` of the card the button lives on (`message.ts`, else
+    /// `container.message_ts`); `None` when Slack omitted both.
+    message_ts: Option<String>,
+}
+
 impl SlackChannel {
     pub fn new(
         bot_token: String,
@@ -3870,11 +3882,12 @@ impl SlackChannel {
     }
 
     /// Try to parse a Socket Mode `interactive` envelope as an approval button tap.
-    /// Returns the token, response, responder, and channel when the first
-    /// action matches `"approval_{TOKEN}_{approve|deny|always}"`.
+    /// Returns the token, response, responder, channel and (when Slack includes it)
+    /// the card's `ts` when the first action matches
+    /// `"approval_{TOKEN}_{approve|deny|always}"`.
     fn try_parse_approval_block_action(
         envelope: &serde_json::Value,
-    ) -> Option<(String, ChannelApprovalResponse, String, String)> {
+    ) -> Option<ApprovalBlockAction> {
         let payload = envelope.get("payload")?;
         if payload.get("type").and_then(|v| v.as_str())? != "block_actions" {
             return None;
@@ -3905,12 +3918,99 @@ impl SlackChannel {
             "always" => ChannelApprovalResponse::AlwaysApprove,
             _ => return None,
         };
-        Some((
-            token.to_string(),
+        let message_ts = payload
+            .pointer("/message/ts")
+            .or_else(|| payload.pointer("/container/message_ts"))
+            .and_then(|v| v.as_str())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        Some(ApprovalBlockAction {
+            token: token.to_string(),
             response,
-            responder.to_string(),
-            channel.to_string(),
-        ))
+            responder: responder.to_string(),
+            channel: channel.to_string(),
+            message_ts,
+        })
+    }
+
+    /// The one-line decision text an approval card is rewritten to once it is
+    /// settled: who decided, what, and for which tool. Reuses the channel-neutral
+    /// approval acknowledgement strings so no new locale keys are needed.
+    fn approval_decision_text(
+        response: &ChannelApprovalResponse,
+        responder: Option<&str>,
+        tool_name: Option<&str>,
+    ) -> String {
+        let mut text = match response {
+            ChannelApprovalResponse::Approve => format!(
+                "✅ *{}*",
+                i18n::get_required_cli_string("channel-telegram-approval-ack-approved")
+            ),
+            ChannelApprovalResponse::AlwaysApprove => format!(
+                "✅✅ *{}*",
+                i18n::get_required_cli_string("channel-telegram-approval-ack-always-approved")
+            ),
+            ChannelApprovalResponse::Deny => format!(
+                "❌ *{}*",
+                i18n::get_required_cli_string("channel-telegram-approval-ack-denied")
+            ),
+        };
+        if let Some(user) = responder {
+            text.push_str(&format!(" by <@{user}>"));
+        }
+        if let Some(tool) = tool_name {
+            text.push_str(&format!(" — `{tool}`"));
+        }
+        text
+    }
+
+    /// Rewrite a settled approval card in place: the buttons go away and the
+    /// card reads as the decision. Best effort — the decision itself was already
+    /// delivered, so a failed `chat.update` is logged, never propagated.
+    async fn finalize_approval_card(&self, channel: &str, ts: &str, text: &str) {
+        let body = serde_json::json!({
+            "channel": channel,
+            "ts": ts,
+            "text": text,
+            "blocks": [{
+                "type": "section",
+                "text": { "type": "mrkdwn", "text": text }
+            }]
+        });
+        let result = self
+            .http_client()
+            .post(self.slack_api_url("chat.update"))
+            .bearer_auth(&self.bot_token)
+            .json(&body)
+            .send()
+            .await;
+        let failure = match result {
+            Ok(resp) if resp.status().is_success() => {
+                let parsed: serde_json::Value = resp.json().await.unwrap_or_default();
+                if parsed.get("ok") == Some(&serde_json::Value::Bool(false)) {
+                    Some(
+                        parsed
+                            .get("error")
+                            .and_then(|e| e.as_str())
+                            .unwrap_or("unknown")
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
+            Ok(resp) => Some(format!("HTTP {}", resp.status())),
+            Err(err) => Some(zeroclaw_providers::sanitize_api_error(&err.to_string())),
+        };
+        if let Some(reason) = failure {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({ "channel": channel, "reason": reason })),
+                "approval card update (chat.update) failed; card left as posted"
+            );
+        }
     }
 
     async fn handle_socket_mode_interactive(
@@ -3919,17 +4019,28 @@ impl SlackChannel {
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
         bot_user_id: &str,
     ) -> bool {
-        if let Some((token, response, responder, channel)) =
-            Self::try_parse_approval_block_action(envelope)
-        {
-            crate::util::resolve_pending_approval(
+        if let Some(action) = Self::try_parse_approval_block_action(envelope) {
+            let (resolution, tool_name) = crate::util::resolve_pending_approval_with_tool(
                 &self.pending_approvals,
-                &token,
-                response,
-                self.is_user_allowed(&responder),
-                &channel,
+                &action.token,
+                action.response.clone(),
+                self.is_user_allowed(&action.responder),
+                &action.channel,
             )
             .await;
+            // Only a decision that actually settled the request rewrites the card;
+            // a rejected (unauthorized) or stale tap leaves it exactly as posted.
+            if matches!(resolution, crate::util::PendingApprovalResolution::Resolved)
+                && let Some(ts) = action.message_ts.as_deref()
+            {
+                let text = Self::approval_decision_text(
+                    &action.response,
+                    Some(&action.responder),
+                    tool_name.as_deref(),
+                );
+                self.finalize_approval_card(&action.channel, ts, &text)
+                    .await;
+            }
             return true;
         }
 
@@ -6022,6 +6133,7 @@ impl Channel for SlackChannel {
 
         // Socket Mode: send interactive Block Kit buttons.
         // Polling mode: send plain text with token-echo instructions.
+        let mut card_ts: Option<String> = None;
         let send_result = if self.app_token.is_some() {
             let heading = i18n::get_required_cli_string("channel-approval-heading-shout");
             let tool_label = i18n::get_required_cli_string("channel-approval-tool-label");
@@ -6047,14 +6159,25 @@ impl Channel for SlackChannel {
                     ]
                 }]
             });
-            self.http_client()
-                .post("https://slack.com/api/chat.postMessage")
+            match self
+                .http_client()
+                .post(self.slack_api_url("chat.postMessage"))
                 .bearer_auth(&self.bot_token)
                 .json(&body)
                 .send()
                 .await
-                .map(|_| ())
-                .map_err(anyhow::Error::from)
+            {
+                Ok(resp) => {
+                    // Remember the card so a timeout can settle it in place.
+                    card_ts = resp
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("ts").and_then(|t| t.as_str()).map(str::to_string));
+                    Ok(())
+                }
+                Err(err) => Err(anyhow::Error::from(err)),
+            }
         } else {
             self.send(&SendMessage::new(
                 crate::util::build_yesno_approval_prompt(
@@ -6079,6 +6202,14 @@ impl Channel for SlackChannel {
                 Ok(Ok(resp)) => zeroclaw_api::channel::AttributedApprovalResponse::operator(resp),
                 Ok(Err(_)) => {
                     self.pending_approvals.lock().await.remove(&token);
+                    if let Some(ts) = card_ts.as_deref() {
+                        let text = Self::approval_decision_text(
+                            &ChannelApprovalResponse::Deny,
+                            None,
+                            Some(&request.tool_name),
+                        );
+                        self.finalize_approval_card(recipient, ts, &text).await;
+                    }
                     zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                         ChannelApprovalResponse::Deny,
                         zeroclaw_api::channel::ApprovalSource::Unreachable,
@@ -6086,6 +6217,18 @@ impl Channel for SlackChannel {
                 }
                 Err(_) => {
                     self.pending_approvals.lock().await.remove(&token);
+                    if let Some(ts) = card_ts.as_deref() {
+                        let text = format!(
+                            "⏳ {} ({}s)",
+                            Self::approval_decision_text(
+                                &ChannelApprovalResponse::Deny,
+                                None,
+                                Some(&request.tool_name),
+                            ),
+                            self.approval_timeout_secs
+                        );
+                        self.finalize_approval_card(recipient, ts, &text).await;
+                    }
                     zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
                         ChannelApprovalResponse::Deny,
                         zeroclaw_api::channel::ApprovalSource::TimedOut,
@@ -9098,15 +9241,16 @@ mod tests {
                 "type": "block_actions",
                 "user": { "id": "U_OPERATOR" },
                 "channel": { "id": "C_ORIGIN" },
+                "message": { "ts": "1710000000.000100" },
                 "actions": [{ "action_id": "approval_abc123_approve" }]
             }
         });
-        let (token, response, responder, channel) =
-            SlackChannel::try_parse_approval_block_action(&envelope).unwrap();
-        assert_eq!(token, "abc123");
-        assert_eq!(response, ChannelApprovalResponse::Approve);
-        assert_eq!(responder, "U_OPERATOR");
-        assert_eq!(channel, "C_ORIGIN");
+        let action = SlackChannel::try_parse_approval_block_action(&envelope).unwrap();
+        assert_eq!(action.token, "abc123");
+        assert_eq!(action.response, ChannelApprovalResponse::Approve);
+        assert_eq!(action.responder, "U_OPERATOR");
+        assert_eq!(action.channel, "C_ORIGIN");
+        assert_eq!(action.message_ts.as_deref(), Some("1710000000.000100"));
     }
 
     #[test]
@@ -9115,16 +9259,194 @@ mod tests {
             "payload": {
                 "type": "block_actions",
                 "user": { "id": "U_OPERATOR" },
-                "container": { "channel_id": "C_ORIGIN" },
+                "container": { "channel_id": "C_ORIGIN", "message_ts": "1710000000.000200" },
                 "actions": [{ "action_id": "approval_xz9q1w_deny" }]
             }
         });
-        let (token, response, responder, channel) =
-            SlackChannel::try_parse_approval_block_action(&envelope).unwrap();
-        assert_eq!(token, "xz9q1w");
-        assert_eq!(response, ChannelApprovalResponse::Deny);
-        assert_eq!(responder, "U_OPERATOR");
-        assert_eq!(channel, "C_ORIGIN");
+        let action = SlackChannel::try_parse_approval_block_action(&envelope).unwrap();
+        assert_eq!(action.token, "xz9q1w");
+        assert_eq!(action.response, ChannelApprovalResponse::Deny);
+        assert_eq!(action.responder, "U_OPERATOR");
+        assert_eq!(action.channel, "C_ORIGIN");
+        assert_eq!(action.message_ts.as_deref(), Some("1710000000.000200"));
+    }
+
+    #[test]
+    fn approval_block_action_without_message_ts_still_parses() {
+        let envelope = serde_json::json!({
+            "payload": {
+                "type": "block_actions",
+                "user": { "id": "U_OPERATOR" },
+                "channel": { "id": "C_ORIGIN" },
+                "actions": [{ "action_id": "approval_abc123_always" }]
+            }
+        });
+        let action = SlackChannel::try_parse_approval_block_action(&envelope).unwrap();
+        assert_eq!(action.response, ChannelApprovalResponse::AlwaysApprove);
+        assert_eq!(action.message_ts, None);
+    }
+
+    fn approval_envelope(action_id: &str, user: &str) -> serde_json::Value {
+        serde_json::json!({
+            "payload": {
+                "type": "block_actions",
+                "user": { "id": user },
+                "channel": { "id": "C_ORIGIN" },
+                "message": { "ts": "1710000000.000100" },
+                "actions": [{ "action_id": action_id }]
+            }
+        })
+    }
+
+    fn test_slack_channel_with_operator(server: &wiremock::MockServer) -> SlackChannel {
+        SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(|| vec!["U_OPERATOR".into()]),
+        )
+        .with_api_base_url(server.uri())
+    }
+
+    #[tokio::test]
+    async fn approval_button_tap_rewrites_the_card_as_the_decision() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat.update"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let ch = test_slack_channel_with_operator(&server);
+        let (approval_tx, approval_rx) = oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "abc123".to_string(),
+            crate::util::PendingApproval {
+                sender: approval_tx,
+                destination: "C_ORIGIN".to_string(),
+                tool_name: "refund_order".to_string(),
+            },
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+
+        assert!(
+            ch.handle_socket_mode_interactive(
+                &approval_envelope("approval_abc123_approve", "U_OPERATOR"),
+                &tx,
+                "U_BOT",
+            )
+            .await
+        );
+        assert_eq!(approval_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+
+        let requests = server.received_requests().await.unwrap();
+        let update = requests
+            .iter()
+            .find(|req| req.url.path() == "/chat.update")
+            .expect("chat.update should rewrite the card");
+        let body: serde_json::Value = serde_json::from_slice(&update.body).unwrap();
+        assert_eq!(body["channel"], "C_ORIGIN");
+        assert_eq!(body["ts"], "1710000000.000100");
+        let text = body["text"].as_str().unwrap();
+        assert!(text.contains("<@U_OPERATOR>"), "{text}");
+        assert!(text.contains("refund_order"), "{text}");
+        let blocks = body["blocks"].as_array().unwrap();
+        assert!(!blocks.is_empty());
+        assert!(blocks.iter().all(|block| block["type"] != "actions"));
+    }
+
+    #[tokio::test]
+    async fn approval_button_tap_from_unauthorized_user_leaves_the_card_alone() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat.update"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let ch = test_slack_channel_with_operator(&server);
+        let (approval_tx, _approval_rx) = oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "abc123".to_string(),
+            crate::util::PendingApproval {
+                sender: approval_tx,
+                destination: "C_ORIGIN".to_string(),
+                tool_name: "refund_order".to_string(),
+            },
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+
+        assert!(
+            ch.handle_socket_mode_interactive(
+                &approval_envelope("approval_abc123_deny", "U_STRANGER"),
+                &tx,
+                "U_BOT",
+            )
+            .await
+        );
+        assert!(ch.pending_approvals.lock().await.contains_key("abc123"));
+    }
+
+    #[tokio::test]
+    async fn approval_timeout_settles_the_card_as_denied() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat.postMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "ts": "1710000000.000300",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat.update"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let ch = SlackChannel::new(
+            unique_test_bot_token(),
+            Some("xapp-test-token".into()),
+            vec![],
+            "slack_test_alias",
+            Arc::new(|| vec!["U_OPERATOR".into()]),
+        )
+        .with_api_base_url(server.uri())
+        .with_approval_timeout_secs(1);
+        let request = ChannelApprovalRequest {
+            tool_name: "refund_order".to_string(),
+            arguments_summary: "order INSP-1004".to_string(),
+            raw_arguments: None,
+        };
+
+        let attributed = ch
+            .request_approval_attributed("C_ORIGIN", &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(attributed.response, ChannelApprovalResponse::Deny);
+
+        let requests = server.received_requests().await.unwrap();
+        let update = requests
+            .iter()
+            .find(|req| req.url.path() == "/chat.update")
+            .expect("chat.update should settle the timed-out card");
+        let body: serde_json::Value = serde_json::from_slice(&update.body).unwrap();
+        assert_eq!(body["ts"], "1710000000.000300");
+        let text = body["text"].as_str().unwrap();
+        assert!(text.starts_with("⏳"), "{text}");
+        assert!(text.contains("refund_order"), "{text}");
     }
 
     #[test]
