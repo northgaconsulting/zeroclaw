@@ -4710,6 +4710,8 @@ data: {\"type\":\"message_stop\"}\n\n";
             base_url: format!("http://{addr}"),
             max_tokens: 4096,
             timeout_secs: 120,
+            replay_assistant_reasoning: true,
+            extra_body: None,
             schema_cache: zeroclaw_api::schema::SchemaCleanCache::new(),
         };
 
@@ -5508,6 +5510,8 @@ data: {\"type\":\"message_stop\"}\n\n";
             base_url: format!("http://{addr}"),
             max_tokens: 4096,
             timeout_secs: 120,
+            replay_assistant_reasoning: true,
+            extra_body: None,
             schema_cache: zeroclaw_api::schema::SchemaCleanCache::new(),
         };
 
